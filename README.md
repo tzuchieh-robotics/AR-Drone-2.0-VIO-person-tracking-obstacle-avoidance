@@ -1,6 +1,6 @@
 # AR.Drone 2.0: VIO, person tracking and obstacle avoidance
 
-**Project page:** https://tzuchieh-robotics.github.io/AR-Drone-2.0-VIO-person-tracking-obstacle-avoidance/
+**Project page:** https://tzuchieh-robotics.github.io/ardrone/
 
 A Parrot AR.Drone 2.0 follows a person you click on, keeps about 3 m away and avoids obstacles, using only its front camera and IMU. Estimation and planning run on a laptop GPU over the drone's Wi-Fi.
 
