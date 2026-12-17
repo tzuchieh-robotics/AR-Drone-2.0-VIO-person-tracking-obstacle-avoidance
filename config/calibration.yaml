@@ -1,0 +1,17 @@
+# AR.Drone 2.0 front camera, 640x360, from recording 20261212_232451 (AprilGrid, tag 21.87 mm).
+# Reprojection RMS 0.40 px on 94 frames. Few board views near the left and right image edges, so distortion
+# is least certain there. Principal point varied by several px between data subsets.
+camera_model: pinhole
+distortion_model: radtan  # k1, k2, p1, p2
+resolution: [640, 360]
+intrinsics: [546.69, 546.09, 319.11, 199.78]  # fx, fy, cx, cy
+distortion_coeffs: [-0.53430, 0.31250, -0.00375, 0.00198]
+# Rotation taking IMU-frame vectors (x forward, y right, z down) to the camera frame (x right, y down, z forward).
+# Translation between IMU and camera was not estimated.
+R_cam_imu:
+- [0.02297, 0.99822, -0.05502]
+- [-0.06331, 0.05638, 0.99640]
+- [0.99773, -0.01940, 0.06449]
+# imu time = video time + this, on the drone_time columns. Optical flow gives -10 to -15 ms on three recordings,
+# board poses give -28 ms: treat as approximate and let the estimator refine it.
+timeshift_video_to_imu_s: -0.012

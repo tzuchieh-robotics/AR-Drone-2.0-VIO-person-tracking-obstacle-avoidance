@@ -1,0 +1,298 @@
+--- a/vins_estimator/src/estimator.cpp	2026-12-13 14:50:22.000000000 -0500
++++ b/vins_estimator/src/estimator.cpp	2026-12-13 23:21:49.983119462 -0500
+@@ -75,6 +75,7 @@
+     f_manager.clearState();
+ 
+     failure_occur = 0;
++    still_start_stamp = -1;
+     relocalization_info = 0;
+ 
+     drift_correct_r = Matrix3d::Identity();
+@@ -131,6 +132,10 @@
+     ROS_DEBUG("Solving %d", frame_count);
+     ROS_DEBUG("number of feature: %d", f_manager.getFeatureCount());
+     Headers[frame_count] = header;
++    points_seen = 0;
++    for (auto &it_per_id : f_manager.feature)
++        if (it_per_id.feature_per_frame.size() >= 4 && it_per_id.endFrame() == frame_count)
++            points_seen++;
+ 
+     ImageFrame imageframe(image, header.stamp.toSec());
+     imageframe.pre_integration = tmp_pre_integration;
+@@ -160,7 +165,9 @@
+         if (frame_count == WINDOW_SIZE)
+         {
+             bool result = false;
+-            if( ESTIMATE_EXTRINSIC != 2 && (header.stamp.toSec() - initial_timestamp) > 0.1)
++            if (ESTIMATE_EXTRINSIC != 2 && stillStart())
++                result = true;
++            else if( ESTIMATE_EXTRINSIC != 2 && (header.stamp.toSec() - initial_timestamp) > 0.1)
+             {
+                result = initialStructure();
+                initial_timestamp = header.stamp.toSec();
+@@ -215,6 +222,49 @@
+         last_P0 = Ps[0];
+     }
+ }
++// The whole window is known to stand still: gravity and gyro bias are then plain IMU averages
++bool Estimator::stillStart()
++{
++    Vector3d acc = Vector3d::Zero(), gyr = Vector3d::Zero();
++    int n = 0;
++    for (int i = 0; i <= WINDOW_SIZE; i++)
++    {
++        auto speed = body_speed.find(Headers[i].stamp.toSec());
++        if (speed == body_speed.end() || speed->second.second.z() > 1 || speed->second.first.norm() > 0)
++            return false;
++        for (size_t k = 0; i > 0 && k < dt_buf[i].size(); k++, n++)
++        {
++            acc += linear_acceleration_buf[i][k];
++            gyr += angular_velocity_buf[i][k];
++        }
++    }
++    if (n < 50)
++        return false;
++    still_bg = gyr / n;
++    still_start_stamp = Headers[0].stamp.toSec();
++    g = G;
++    for (int i = 0; i <= WINDOW_SIZE; i++)
++    {
++        Rs[i] = Utility::g2R(acc / n);
++        Ps[i] = Vs[i] = Bas[i] = Vector3d::Zero();
++        Bgs[i] = still_bg;
++        if (i > 0)
++            pre_integrations[i]->repropagate(Vector3d::Zero(), still_bg);
++    }
++    VectorXd no_depth = f_manager.getDepthVector();
++    no_depth.setConstant(-1);
++    f_manager.clearDepth(no_depth);
++    ROS_INFO_STREAM("start from standing still, gyro bias " << still_bg.transpose());
++    return true;
++}
++
++BiasPriorFactor *Estimator::biasPrior() const
++{
++    if (still_start_stamp < 0 || Headers[0].stamp.toSec() != still_start_stamp)
++        return nullptr;
++    return new BiasPriorFactor(Vector3d::Zero(), still_bg, 0.7, 0.002);
++}
++
+ bool Estimator::initialStructure()
+ {
+     TicToc t_sfm;
+@@ -716,6 +766,16 @@
+         IMUFactor* imu_factor = new IMUFactor(pre_integrations[j]);
+         problem.AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j], para_SpeedBias[j]);
+     }
++    if (BiasPriorFactor *prior = biasPrior())
++        problem.AddResidualBlock(prior, NULL, para_SpeedBias[0]);
++    // no Huber or Cauchy: they weaken the pull exactly when the estimate runs away (blank wall) and needs it
++    ceres::LossFunction *speed_loss = NULL;
++    for (int i = 0; i <= WINDOW_SIZE; i++)
++    {
++        auto speed = body_speed.find(Headers[i].stamp.toSec());
++        if (speed != body_speed.end())
++            problem.AddResidualBlock(new BodySpeedFactor(speed->second.first, speed->second.second), speed_loss, para_Pose[i], para_SpeedBias[i]);
++    }
+     int f_m_cnt = 0;
+     int feature_index = -1;
+     for (auto &it_per_id : f_manager.feature)
+@@ -858,6 +918,16 @@
+         }
+ 
+         {
++            if (BiasPriorFactor *prior = biasPrior())
++                marginalization_info->addResidualBlockInfo(new ResidualBlockInfo(prior, NULL, vector<double *>{para_SpeedBias[0]}, vector<int>{0}));
++            auto speed = body_speed.find(Headers[0].stamp.toSec());
++            if (speed != body_speed.end())
++                marginalization_info->addResidualBlockInfo(new ResidualBlockInfo(new BodySpeedFactor(speed->second.first, speed->second.second), speed_loss,
++                                                                                 vector<double *>{para_Pose[0], para_SpeedBias[0]}, vector<int>{0, 1}));
++            body_speed.erase(body_speed.begin(), body_speed.upper_bound(Headers[0].stamp.toSec()));
++        }
++
++        {
+             int feature_index = -1;
+             for (auto &it_per_id : f_manager.feature)
+             {
+--- a/vins_estimator/src/estimator.h	2026-12-13 14:50:22.000000000 -0500
++++ b/vins_estimator/src/estimator.h	2026-12-13 23:21:49.982962363 -0500
+@@ -17,6 +17,7 @@
+ #include "factor/projection_factor.h"
+ #include "factor/projection_td_factor.h"
+ #include "factor/marginalization_factor.h"
++#include "factor/body_speed_factor.h"
+ 
+ #include <unordered_map>
+ #include <queue>
+@@ -38,6 +39,8 @@
+     // internal
+     void clearState();
+     bool initialStructure();
++    bool stillStart();
++    BiasPriorFactor *biasPrior() const;
+     bool visualInitialAlign();
+     bool relativePose(Matrix3d &relative_R, Vector3d &relative_T, int &l);
+     void slideWindow();
+@@ -120,6 +123,10 @@
+     vector<double *> last_marginalization_parameter_blocks;
+ 
+     map<double, ImageFrame> all_image_frame;
++    map<double, pair<Vector3d, Vector3d>> body_speed; // image stamp -> speed in body frame, sigma
++    double still_start_stamp = -1; // first frame of a start from standing still, while it is in the window
++    Vector3d still_bg;
++    int points_seen = 0; // points followed over at least 4 frames of the window and still seen
+     IntegrationBase *tmp_pre_integration;
+ 
+     //relocalization variable
+--- a/vins_estimator/src/estimator_node.cpp	2026-12-13 14:50:22.000000000 -0500
++++ b/vins_estimator/src/estimator_node.cpp	2026-12-13 23:18:03.000000000 -0500
+@@ -7,6 +7,7 @@
+ #include <ros/ros.h>
+ #include <cv_bridge/cv_bridge.h>
+ #include <opencv2/opencv.hpp>
++#include <geometry_msgs/TwistStamped.h>
+ 
+ #include "estimator.h"
+ #include "parameters.h"
+@@ -176,6 +177,15 @@
+     con.notify_one();
+ }
+ 
++// geometry_msgs/TwistStamped: linear = speed in body frame, angular = its sigma
++map<double, pair<Vector3d, Vector3d>> speed_buf;
++void speed_callback(const geometry_msgs::TwistStampedConstPtr &msg)
++{
++    std::lock_guard<std::mutex> lock(m_buf);
++    speed_buf[msg->header.stamp.toSec()] = make_pair(Vector3d(msg->twist.linear.x, msg->twist.linear.y, msg->twist.linear.z),
++                                                     Vector3d(msg->twist.angular.x, msg->twist.angular.y, msg->twist.angular.z));
++}
++
+ void restart_callback(const std_msgs::BoolConstPtr &restart_msg)
+ {
+     if (restart_msg->data == true)
+@@ -311,6 +321,14 @@
+                 xyz_uv_velocity << x, y, z, p_u, p_v, velocity_x, velocity_y;
+                 image[feature_id].emplace_back(camera_id,  xyz_uv_velocity);
+             }
++            {
++                std::lock_guard<std::mutex> lock(m_buf);
++                double img_t = img_msg->header.stamp.toSec() + estimator.td;
++                auto speed = speed_buf.upper_bound(img_t);
++                if (speed != speed_buf.begin() && img_t - (--speed)->first < 0.03)
++                    estimator.body_speed[img_msg->header.stamp.toSec()] = speed->second;
++                speed_buf.erase(speed_buf.begin(), speed_buf.lower_bound(img_t - 0.1));
++            }
+             estimator.processImage(image, img_msg->header);
+ 
+             double whole_t = t_s.toc();
+@@ -357,6 +375,8 @@
+     ros::Subscriber sub_restart = n.subscribe("/feature_tracker/restart", 2000, restart_callback);
+     ros::Subscriber sub_relo_points = n.subscribe("/pose_graph/match_points", 2000, relocalization_callback);
+ 
++    ros::Subscriber sub_speed = n.subscribe("/body_speed", 2000, speed_callback, ros::TransportHints().tcpNoDelay());
++
+     std::thread measurement_process{process};
+     ros::spin();
+ 
+--- a/vins_estimator/src/factor/body_speed_factor.h	1969-12-31 19:00:00.000000000 -0500
++++ b/vins_estimator/src/factor/body_speed_factor.h	2026-12-13 23:18:03.000000000 -0500
+@@ -0,0 +1,62 @@
++#pragma once
++#include <ceres/ceres.h>
++#include <eigen3/Eigen/Dense>
++#include "../utility/utility.h"
++
++// Speed measured in the body frame (x forward, y left, z up): residual = (R^T V - measured) / sigma
++class BodySpeedFactor : public ceres::SizedCostFunction<3, 7, 9>
++{
++  public:
++    BodySpeedFactor(const Eigen::Vector3d &speed, const Eigen::Vector3d &sigma) : speed(speed), weight(sigma.cwiseInverse()) {}
++
++    virtual bool Evaluate(double const *const *parameters, double *residuals, double **jacobians) const
++    {
++        Eigen::Quaterniond Q(parameters[0][6], parameters[0][3], parameters[0][4], parameters[0][5]);
++        Eigen::Vector3d V(parameters[1][0], parameters[1][1], parameters[1][2]);
++        Eigen::Matrix3d Rt = Q.toRotationMatrix().transpose();
++        Eigen::Vector3d body = Rt * V;
++        Eigen::Map<Eigen::Vector3d> r(residuals);
++        r = weight.asDiagonal() * (body - speed);
++        if (jacobians && jacobians[0])
++        {
++            Eigen::Map<Eigen::Matrix<double, 3, 7, Eigen::RowMajor>> J(jacobians[0]);
++            J.setZero();
++            J.block<3, 3>(0, 3) = weight.asDiagonal() * Utility::skewSymmetric(body);
++        }
++        if (jacobians && jacobians[1])
++        {
++            Eigen::Map<Eigen::Matrix<double, 3, 9, Eigen::RowMajor>> J(jacobians[1]);
++            J.setZero();
++            J.block<3, 3>(0, 0) = weight.asDiagonal() * Rt;
++        }
++        return true;
++    }
++
++    Eigen::Vector3d speed, weight;
++};
++
++// Starting knowledge of one frame's accelerometer and gyro bias
++class BiasPriorFactor : public ceres::SizedCostFunction<6, 9>
++{
++  public:
++    BiasPriorFactor(const Eigen::Vector3d &ba, const Eigen::Vector3d &bg, double sigma_ba, double sigma_bg)
++    {
++        mean << ba, bg;
++        weight << Eigen::Vector3d::Constant(1 / sigma_ba), Eigen::Vector3d::Constant(1 / sigma_bg);
++    }
++
++    virtual bool Evaluate(double const *const *parameters, double *residuals, double **jacobians) const
++    {
++        Eigen::Map<Eigen::Matrix<double, 6, 1>> r(residuals);
++        r = weight.asDiagonal() * (Eigen::Map<const Eigen::Matrix<double, 6, 1>>(parameters[0] + 3) - mean);
++        if (jacobians && jacobians[0])
++        {
++            Eigen::Map<Eigen::Matrix<double, 6, 9, Eigen::RowMajor>> J(jacobians[0]);
++            J.setZero();
++            J.rightCols<6>() = weight.asDiagonal();
++        }
++        return true;
++    }
++
++    Eigen::Matrix<double, 6, 1> mean, weight;
++};
+--- a/vins_estimator/src/feature_manager.cpp	2026-12-13 14:50:22.000000000 -0500
++++ b/vins_estimator/src/feature_manager.cpp	2026-12-13 23:18:03.000000000 -0500
+@@ -214,6 +214,7 @@
+         ROS_ASSERT(NUM_OF_CAM == 1);
+         Eigen::MatrixXd svd_A(2 * it_per_id.feature_per_frame.size(), 4);
+         int svd_idx = 0;
++        double baseline = 0;
+ 
+         Eigen::Matrix<double, 3, 4> P0;
+         Eigen::Vector3d t0 = Ps[imu_i] + Rs[imu_i] * tic[0];
+@@ -228,6 +229,7 @@
+             Eigen::Vector3d t1 = Ps[imu_j] + Rs[imu_j] * tic[0];
+             Eigen::Matrix3d R1 = Rs[imu_j] * ric[0];
+             Eigen::Vector3d t = R0.transpose() * (t1 - t0);
++            baseline = std::max(baseline, t.norm());
+             Eigen::Matrix3d R = R0.transpose() * R1;
+             Eigen::Matrix<double, 3, 4> P;
+             P.leftCols<3>() = R.transpose();
+@@ -248,7 +250,7 @@
+         it_per_id.estimated_depth = svd_method;
+         //it_per_id->estimated_depth = INIT_DEPTH;
+ 
+-        if (it_per_id.estimated_depth < 0.1)
++        if (it_per_id.estimated_depth < 0.1 || baseline < 0.01) // no depth information while standing still
+         {
+             it_per_id.estimated_depth = INIT_DEPTH;
+         }
+--- a/vins_estimator/src/utility/visualization.cpp	2026-12-13 14:50:22.000000000 -0500
++++ b/vins_estimator/src/utility/visualization.cpp	2026-12-13 23:21:49.983216437 -0500
+@@ -123,6 +123,7 @@
+         odometry.twist.twist.linear.x = estimator.Vs[WINDOW_SIZE].x();
+         odometry.twist.twist.linear.y = estimator.Vs[WINDOW_SIZE].y();
+         odometry.twist.twist.linear.z = estimator.Vs[WINDOW_SIZE].z();
++        odometry.pose.covariance[0] = estimator.points_seen; // not a covariance: tells the reader whether to trust the pose
+         pub_odometry.publish(odometry);
+ 
+         geometry_msgs::PoseStamped pose_stamped;

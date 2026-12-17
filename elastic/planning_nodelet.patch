@@ -1,0 +1,42 @@
+diff --git a/src/planning/planning/src/planning_nodelet.cpp b/src/planning/planning/src/planning_nodelet.cpp
+index b9c36c1..cfb06fe 100644
+--- a/src/planning/planning/src/planning_nodelet.cpp
++++ b/src/planning/planning/src/planning_nodelet.cpp
+@@ -55,6 +55,8 @@ class Nodelet : public nodelet::Nodelet {
+   int traj_id_ = 0;
+   bool wait_hover_ = true;
+   bool force_hover_ = true;
++  bool replan_from_odom_ = false;
++  double replan_gap_ = 1e9;  // m off the plan to replan from the odometry (live 0.5: the drone lagged up to 7 m, 20261217_010423)
+ 
+   nav_msgs::Odometry odom_msg_, target_msg_;
+   quadrotor_msgs::OccMap3d map_msg_;
+@@ -267,7 +269,8 @@ class Nodelet : public nodelet::Nodelet {
+     iniState.setZero(3, 3);
+     ros::Time replan_stamp = ros::Time::now() + ros::Duration(0.03);
+     double replan_t = (replan_stamp - replan_stamp_).toSec();
+-    if (force_hover_ || replan_t > traj_poly_.getTotalDuration()) {
++    if (force_hover_ || replan_from_odom_ || replan_t > traj_poly_.getTotalDuration() ||  // replan_from_odom_: offline replay, the drone does not fly the plan
++        (traj_poly_.getPos(replan_t) - odom_p).norm() > replan_gap_) {  // the drone fell behind the plan: start from where it is
+       // should replan from the hover state
+       iniState.col(0) = odom_p;
+       iniState.col(1) = odom_v;
+@@ -511,7 +514,8 @@ class Nodelet : public nodelet::Nodelet {
+     iniState.setZero(3, 3);
+     ros::Time replan_stamp = ros::Time::now() + ros::Duration(0.03);
+     double replan_t = (replan_stamp - replan_stamp_).toSec();
+-    if (force_hover_ || replan_t > traj_poly_.getTotalDuration()) {
++    if (force_hover_ || replan_from_odom_ || replan_t > traj_poly_.getTotalDuration() ||  // replan_from_odom_: offline replay, the drone does not fly the plan
++        (traj_poly_.getPos(replan_t) - odom_p).norm() > replan_gap_) {  // the drone fell behind the plan: start from where it is
+       // should replan from the hover state
+       iniState.col(0) = odom_p;
+       iniState.col(1) = odom_v;
+@@ -749,6 +753,8 @@ class Nodelet : public nodelet::Nodelet {
+     nh.getParam("tracking_dist", tracking_dist_);
+     nh.getParam("tolerance_d", tolerance_d_);
+     nh.getParam("debug", debug_);
++    nh.getParam("replan_from_odom", replan_from_odom_);
++    nh.getParam("replan_gap", replan_gap_);
+     nh.getParam("fake", fake_);
+ 
+     gridmapPtr_ = std::make_shared<mapping::OccGridMap>();

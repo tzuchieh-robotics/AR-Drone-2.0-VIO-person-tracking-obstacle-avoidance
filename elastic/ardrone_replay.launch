@@ -1,0 +1,80 @@
+<launch>
+  <!-- Elastic-Tracker on a replayed AR.Drone recording (ardrone_follow.py): our depth, VINS odom and Kalman target in, plans out. -->
+  <arg name="replan_from_odom" default="true"/>
+  <arg name="replan_gap" default="1e9"/>  <!-- m off the plan to replan from the odometry; live 0.5 -->  <!-- true offline (the drone did not fly the plans), false live -->
+  <arg name="vmax" default="1.0"/>
+  <arg name="amax" default="2.0"/>
+  <arg name="tracking_dist" default="2.0"/>
+  <arg name="tolerance_d" default="0.3"/>  <!-- m around tracking_dist left alone; live 0.8: the person's depth swung 0.5 m with the drone's pitch -->
+  <param name="use_sim_time" value="true"/>  <!-- clock = drone time, from the replay or the live bridge -->
+  <node pkg="nodelet" type="nodelet" name="manager" args="manager" output="screen">
+    <param name="num_worker_threads" value="8"/>
+  </node>
+  <node pkg="nodelet" type="nodelet" name="mapping" args="load mapping/Nodelet manager" output="screen">
+    <!-- undistorted AR.Drone front camera at half resolution; body = VINS IMU frame -->
+    <param name="camera_rate" value="10.0"/>
+    <param name="camera_range" value="5.0"/>
+    <param name="cam_width" value="320"/>
+    <param name="cam_height" value="180"/>
+    <param name="cam_fx" value="273.345"/>
+    <param name="cam_fy" value="273.045"/>
+    <param name="cam_cx" value="159.555"/>
+    <param name="cam_cy" value="99.89"/>
+    <param name="depth_scaling_factor" value="1000.0"/>
+    <rosparam param="cam2body_R">[0.02297, -0.06331, 0.99773, -0.99822, -0.05638, 0.0194, 0.05502, -0.9964, -0.06449]</rosparam>
+    <rosparam param="cam2body_p">[0.21, 0.0, 0.0]</rosparam>
+    <remap from="~odom" to="odom"/>
+    <remap from="~depth" to="depth"/>
+    <remap from="~target" to="target_true"/>  <!-- the person's real height, for masking them out of the map -->
+    <remap from="~gridmap" to="gridmap"/>
+    <remap from="~gridmap_inflate" to="gridmap_inflate"/>
+    <param name="use_mask" value="true"/>
+    <param name="down_sample_factor" value="2"/>
+    <param name="depth_filter_tolerance" value="0.15"/>
+    <param name="depth_filter_mindist" value="0.2"/>
+    <param name="depth_filter_margin" value="2"/>
+    <param name="p_min" value="-199"/>
+    <param name="p_max" value=" 220"/>
+    <param name="p_hit" value="  62"/>
+    <param name="p_mis" value="  62"/>
+    <param name="p_occ" value=" 139"/>
+    <param name="p_def" value="-199"/>
+    <param name="resolution" value="0.15"/>
+    <param name="local_x" value="20"/>
+    <param name="local_y" value="20"/>
+    <param name="local_z" value="5"/>
+    <param name="inflate_size" value="1"/>
+  </node>
+  <node pkg="nodelet" type="nodelet" name="planning" args="load planning/Nodelet manager" output="screen">
+    <remap from="~odom" to="odom"/>
+    <remap from="~gridmap_inflate" to="gridmap_inflate"/>
+    <remap from="~heartbeat" to="heartbeat"/>
+    <remap from="~trajectory" to="trajectory"/>
+    <remap from="~replanState" to="replanState"/>
+    <remap from="~target" to="target"/>
+    <remap from="~triger" to="/triger"/>
+    <remap from="~land_triger" to="/land_triger"/>
+    <param name="replan_from_odom" value="$(arg replan_from_odom)"/>
+    <param name="replan_gap" value="$(arg replan_gap)"/>
+    <param name="plan_hz" value="10"/>
+    <param name="K" value="8"/>
+    <!-- AR.Drone indoors: slower than the paper's 3 m/s -->
+    <param name="vmax" value="$(arg vmax)"/>
+    <param name="amax" value="$(arg amax)"/>
+    <param name="rhoT" value="100.0"/>
+    <param name="rhoP" value="10000.0"/>
+    <param name="rhoV" value="1000.0"/>
+    <param name="rhoA" value="1000.0"/>
+    <param name="rhoTracking" value="1000.0"/>
+    <param name="rhosVisibility" value="10000.0"/>
+    <param name="theta_clearance" value="0.8"/>
+    <param name="clearance_d" value="0.2"/>
+    <param name="tolerance_d" value="$(arg tolerance_d)"/>
+    <param name="tracking_dist" value="$(arg tracking_dist)"/>
+    <param name="tracking_dur" value="3.0"/>
+    <param name="tracking_dt" value="0.2"/>
+    <param name="debug" value="false"/>
+    <param name="prediction/rho_a" value="1.0"/>
+    <param name="prediction/vmax" value="2.0"/>
+  </node>
+</launch>
